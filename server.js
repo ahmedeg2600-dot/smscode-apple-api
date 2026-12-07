@@ -56,6 +56,13 @@ async function heroOfficial(pathname, options = {}) {
   }));
 }
 
+function verificationResult(order) {
+  const source = [order?.otp_code, order?.otp_message_decoded, order?.otp_message].filter(Boolean).join(" ");
+  const code = order?.otp_code || source.match(/\b\d{4,8}\b/)?.[0] || null;
+  if (code) return { success: true, status: "success", message: "verification code received", code };
+  return { success: true, status: "waiting", message: "waiting verification code", code: null };
+}
+
 app.get("/api/health", (_req, res) => res.json({ ok: true, service: "apple-number-gui", version: "no-server-file-write-1" }));
 app.get("/api/config-status", (_req, res) => res.json({
   ok: true,
@@ -112,7 +119,10 @@ app.post("/api/order", async (req, res) => {
 });
 
 app.get("/api/order/smscode/:id", async (req, res) => {
-  try { res.json(await smscode(`/orders/${encodeURIComponent(req.params.id)}`)); }
+  try {
+    const result = await smscode(`/orders/${encodeURIComponent(req.params.id)}`);
+    res.json(verificationResult(result?.data || result));
+  }
   catch (e) { res.status(502).json({ error: e.message }); }
 });
 app.get("/api/order/hero/:id", async (req, res) => {
