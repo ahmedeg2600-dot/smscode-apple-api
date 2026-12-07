@@ -7,6 +7,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
 const SMSCODE_BASE = process.env.SMSCODE_BASE_URL || "https://api.smscode.gg/v1";
+const SMSCODE_V2_BASE = process.env.SMSCODE_V2_BASE_URL || SMSCODE_BASE.replace(/\/v1\/?$/, "/v2");
 const HERO_BASE = process.env.HEROSMS_BASE_URL || "https://hero-sms.com";
 
 app.use(express.json({ limit: "32kb" }));
@@ -39,6 +40,14 @@ async function smscode(pathname, options = {}) {
   }));
 }
 
+async function smscodeAt(base, pathname, options = {}) {
+  const token = requireToken("smscode");
+  return json(await fetch(`${base}${pathname}`, {
+    ...options,
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", ...(options.headers || {}) }
+  }));
+}
+
 async function heroLegacy(params) {
   const token = requireToken("hero");
   const query = new URLSearchParams({ api_key: token, ...params });
@@ -59,7 +68,12 @@ async function heroOfficial(pathname, options = {}) {
 function verificationResult(order) {
   const source = [order?.otp_code, order?.otp_message_decoded, order?.otp_message].filter(Boolean).join(" ");
   const code = order?.otp_code || source.match(/\b\d{4,8}\b/)?.[0] || null;
-  if (code) return { success: true, status: "success", message: "verification code received", code };
+  const receivedAt = order?.otp_received_at ? Date.parse(order.otp_received_at) : NaN;
+  const ageMs = Number.isFinite(receivedAt) ? Date.now() - receivedAt : 0;
+  // Keep the link reusable: hide a previously delivered code after 60 seconds.
+  if (code && ageMs >= 0 && ageMs <= 60_000) {
+    return { success: true, status: "success", message: "verification code received", code };
+  }
   return { success: true, status: "waiting", message: "waiting verification code", code: null };
 }
 
@@ -74,8 +88,18 @@ app.get("/api/smscode/countries", async (_req, res) => {
 });
 app.get("/api/smscode/products", async (req, res) => {
   try {
-    const q = new URLSearchParams({ country_id: req.query.country_id, limit: "1000", sort: "price_asc" });
-    res.json(await smscode(`/catalog/products?${q}`));
+    const countryId = String(req.query.country_id || "");
+    const services = await smscode(`/catalog/services?country_id=${encodeURIComponent(countryId)}`);
+    const apple = (services.data || []).find((service) =>
+      String(service.code || "").toLowerCase().includes("apple") || String(service.name || "").toLowerCase().includes("apple")
+    );
+    if (!apple) throw new Error("خدمة Apple غير متاحة لهذه الدولة");
+    const q = new URLSearchParams({ country_id: countryId, platform_id: String(apple.id), limit: "10000", sort: "price_asc" });
+    const products = await smscodeAt(SMSCODE_V2_BASE, `/catalog/products?${q}`);
+    if (Array.isArray(products.data)) {
+      products.data = products.data.map((product) => ({ ...product, service_name: apple.name || "Apple", platform_name: apple.name || "Apple" }));
+    }
+    res.json(products);
   } catch (e) { res.status(502).json({ error: e.message }); }
 });
 
