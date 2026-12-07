@@ -12,6 +12,17 @@ app.get("/api/health", (_req, res) => {
   });
 });
 
+app.get("/api/config-status", (_req, res) => {
+  res.json({
+    ok: true,
+    providers: {
+      smscode: Boolean(process.env.SMSCODE_TOKEN),
+      hero_sms: Boolean(process.env.HEROSMS_TOKEN)
+    },
+    note: "Token values are never returned"
+  });
+});
+
 app.get("/", (_req, res) => {
   res.json({ ok: true, message: "SMS provider API is running" });
 });
