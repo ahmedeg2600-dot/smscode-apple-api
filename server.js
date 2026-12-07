@@ -1,6 +1,5 @@
 import express from "express";
 import crypto from "node:crypto";
-import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -9,7 +8,6 @@ const app = express();
 const PORT = Number(process.env.PORT || 3000);
 const SMSCODE_BASE = process.env.SMSCODE_BASE_URL || "https://api.smscode.gg/v1";
 const HERO_BASE = process.env.HEROSMS_BASE_URL || "https://hero-sms.com";
-const DATA_FILE = path.join(__dirname, "numbers.json");
 
 app.use(express.json({ limit: "32kb" }));
 app.use(express.static(path.join(__dirname, "public")));
@@ -50,17 +48,15 @@ async function heroLegacy(params) {
   return text;
 }
 
-async function readRecords() {
-  try { return JSON.parse(await fs.readFile(DATA_FILE, "utf8")); }
-  catch { return []; }
-}
-async function saveRecord(record) {
-  const records = await readRecords();
-  records.unshift(record);
-  await fs.writeFile(DATA_FILE, JSON.stringify(records.slice(0, 500), null, 2));
+async function heroOfficial(pathname, options = {}) {
+  const token = requireToken("hero");
+  return json(await fetch(`${HERO_BASE}/api/v1${pathname}`, {
+    ...options,
+    headers: { Authorization: `ApiKey ${token}`, Accept: "application/json", ...(options.headers || {}) }
+  }));
 }
 
-app.get("/api/health", (_req, res) => res.json({ ok: true, service: "apple-number-gui" }));
+app.get("/api/health", (_req, res) => res.json({ ok: true, service: "apple-number-gui", version: "no-server-file-write-1" }));
 app.get("/api/config-status", (_req, res) => res.json({
   ok: true,
   providers: { smscode: Boolean(process.env.SMSCODE_TOKEN), hero: Boolean(process.env.HEROSMS_TOKEN) }
@@ -76,14 +72,15 @@ app.get("/api/smscode/products", async (req, res) => {
   } catch (e) { res.status(502).json({ error: e.message }); }
 });
 
-// Hero's compatibility API is used here because it exposes the common countries/prices/status flow.
+// Countries remain compatible with the legacy endpoint; prices use Hero's official API.
 app.get("/api/hero/countries", async (_req, res) => {
   try { res.json({ data: JSON.parse(await heroLegacy({ action: "getCountries" })) }); }
   catch (e) { res.status(502).json({ error: e.message }); }
 });
 app.get("/api/hero/products", async (_req, res) => {
-  try { res.json({ data: JSON.parse(await heroLegacy({ action: "getPrices" })) }); }
-  catch (e) { res.status(502).json({ error: e.message }); }
+  try {
+    res.json(await heroOfficial("/activations/offers/sms"));
+  } catch (e) { res.status(502).json({ error: e.message }); }
 });
 
 app.post("/api/order", async (req, res) => {
@@ -108,7 +105,8 @@ app.post("/api/order", async (req, res) => {
     } else throw new Error("مزود غير صالح");
     const statusUrl = `/api/order/${provider}/${record.id}`;
     record.statusUrl = statusUrl;
-    await saveRecord(record);
+    // Vercel's deployed filesystem is read-only. The Windows GUI persists
+    // the number and status URL locally in numbers.txt/numbers.json.
     res.json({ ...result, record, statusUrl });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
@@ -122,7 +120,6 @@ app.get("/api/order/hero/:id", async (req, res) => {
   catch (e) { res.status(502).json({ error: e.message }); }
 });
 
-app.get("/api/records", async (_req, res) => res.json({ data: await readRecords() }));
 app.get("*", (_req, res) => res.sendFile(path.join(__dirname, "public", "index.html")));
 
 if (process.env.NODE_ENV !== "production") app.listen(PORT, "0.0.0.0", () => console.log(`Apple GUI listening on :${PORT}`));
