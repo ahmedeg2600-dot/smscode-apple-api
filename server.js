@@ -14,7 +14,7 @@ const DATA_FILE = path.join(__dirname, "numbers.json");
 app.use(express.json({ limit: "32kb" }));
 app.use(express.static(path.join(__dirname, "public")));
 
-const json = async (res, response) => {
+const json = async (response) => {
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
     const message = body?.error?.message || body?.message || `Provider HTTP ${response.status}`;
