@@ -144,7 +144,9 @@ app.post("/api/order", async (req, res) => {
 
 app.get("/api/order/smscode/:id", async (req, res) => {
   try {
-    const result = await smscode(`/orders/${encodeURIComponent(req.params.id)}`);
+    // The main account script creates SMS Code orders through the v2 API.
+    // Query the same v2 order endpoint here; using v1 causes Provider HTTP 400.
+    const result = await smscodeAt(SMSCODE_V2_BASE, `/orders/${encodeURIComponent(req.params.id)}`);
     res.json(verificationResult(result?.data || result));
   }
   catch (e) { res.status(502).json({ error: e.message }); }
