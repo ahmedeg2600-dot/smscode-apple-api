@@ -14,10 +14,12 @@ app.use(express.json({ limit: "32kb" }));
 app.use(express.static(path.join(__dirname, "public")));
 
 const json = async (response) => {
-  const body = await response.json().catch(() => ({}));
+  const raw = await response.text();
+  let body = {};
+  try { body = raw ? JSON.parse(raw) : {}; } catch { body = {}; }
   if (!response.ok) {
-    const providerDetail = body?.error?.message || body?.error || body?.message || body;
-    throw new Error(`Provider HTTP ${response.status}: ${JSON.stringify(providerDetail)}`);
+    const providerDetail = body?.error?.message || body?.error || body?.message || (raw || "<empty body>");
+    throw new Error(`Provider HTTP ${response.status}: ${typeof providerDetail === "string" ? providerDetail : JSON.stringify(providerDetail)}`);
   }
   return body;
 };
