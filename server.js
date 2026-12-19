@@ -16,8 +16,8 @@ app.use(express.static(path.join(__dirname, "public")));
 const json = async (response) => {
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
-    const message = body?.error?.message || body?.message || `Provider HTTP ${response.status}`;
-    throw new Error(message);
+    const providerDetail = body?.error?.message || body?.error || body?.message || body;
+    throw new Error(`Provider HTTP ${response.status}: ${JSON.stringify(providerDetail)}`);
   }
   return body;
 };
