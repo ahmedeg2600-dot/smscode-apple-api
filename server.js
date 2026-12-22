@@ -9,6 +9,12 @@ const PORT = Number(process.env.PORT || 3000);
 const SMSCODE_BASE = process.env.SMSCODE_BASE_URL || "https://api.smscode.gg/v1";
 const SMSCODE_V2_BASE = process.env.SMSCODE_V2_BASE_URL || SMSCODE_BASE.replace(/\/v1\/?$/, "/v2");
 const HERO_BASE = process.env.HEROSMS_BASE_URL || "https://hero-sms.com";
+// OTPMailbox may poll a statusUrl for several minutes. When SMSCode receives
+// a resend, its otp_code and otp_received_at are replaced by the new values.
+const configuredCodeTtl = Number(process.env.SMSCODE_CODE_TTL_MS || 300_000);
+const SMSCODE_CODE_TTL_MS = Number.isFinite(configuredCodeTtl)
+  ? Math.max(60_000, configuredCodeTtl)
+  : 300_000;
 
 app.use(express.json({ limit: "32kb" }));
 app.use(express.static(path.join(__dirname, "public")));
@@ -68,15 +74,50 @@ async function heroOfficial(pathname, options = {}) {
 }
 
 function verificationResult(order) {
-  const source = [order?.otp_code, order?.otp_message_decoded, order?.otp_message].filter(Boolean).join(" ");
-  const code = order?.otp_code || source.match(/\b\d{4,8}\b/)?.[0] || null;
+  // Prefer SMSCode's canonical field so an old number inside the message body
+  // cannot win over the newest provider code after a resend.
+  const canonicalCode = String(order?.otp_code || "").match(/\b\d{4,8}\b/)?.[0] || null;
+  const source = [order?.otp_message_decoded, order?.otp_message].filter(Boolean).join(" ");
+  const code = canonicalCode || source.match(/\b\d{4,8}\b/)?.[0] || null;
   const receivedAt = order?.otp_received_at ? Date.parse(order.otp_received_at) : NaN;
   const ageMs = Number.isFinite(receivedAt) ? Date.now() - receivedAt : 0;
-  // Keep the link reusable: hide a previously delivered code after 60 seconds.
-  if (code && ageMs >= 0 && ageMs <= 60_000) {
+  const validAge = !Number.isFinite(receivedAt) || (ageMs >= -30_000 && ageMs <= SMSCODE_CODE_TTL_MS);
+  if (code && validAge) {
+    return {
+      success: true,
+      status: "success",
+      message: "verification code received",
+      code,
+      received_at: Number.isFinite(receivedAt) ? new Date(receivedAt).toISOString() : null,
+      code_age_seconds: Number.isFinite(receivedAt) ? Math.max(0, Math.floor(ageMs / 1000)) : null,
+    };
+  }
+  return {
+    success: true,
+    status: "waiting",
+    message: "waiting for a fresh verification code",
+    code: null,
+    received_at: null,
+    code_age_seconds: null,
+  };
+}
+
+function heroVerificationResult(raw) {
+  // Hero's getStatusV2 response carries the current code in either data.code
+  // or data.smsCode. The provider replaces this value when a fresh SMS is
+  // requested, so the statusUrl always exposes the newest code and never a
+  // locally cached response.
+  let payload = raw;
+  if (typeof payload === "string") {
+    try { payload = JSON.parse(payload); } catch { payload = { raw: payload }; }
+  }
+  const data = payload?.data && typeof payload.data === "object" ? payload.data : payload;
+  const code = String(data?.code || data?.smsCode || payload?.code || payload?.smsCode || "")
+    .match(/\b\d{4,8}\b/)?.[0] || null;
+  if (code) {
     return { success: true, status: "success", message: "verification code received", code };
   }
-  return { success: true, status: "waiting", message: "waiting verification code", code: null };
+  return { success: true, status: "waiting", message: "waiting for a fresh verification code", code: null };
 }
 
 app.get("/api/health", (_req, res) => res.json({ ok: true, service: "apple-number-gui", version: "no-server-file-write-1" }));
@@ -149,12 +190,29 @@ app.get("/api/order/smscode/:id", async (req, res) => {
     // The main account script creates SMS Code orders through the v2 API.
     // Query the same v2 order endpoint here; using v1 causes Provider HTTP 400.
     const result = await smscodeAt(SMSCODE_V2_BASE, `/orders/${encodeURIComponent(req.params.id)}`);
+    // OTPMailbox must always see the provider's newest state, never a cached
+    // response from Vercel, a browser, or an intermediate CDN.
+    res.set({
+      "Cache-Control": "no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0",
+      Pragma: "no-cache",
+      Expires: "0",
+    });
     res.json(verificationResult(result?.data || result));
   }
   catch (e) { res.status(502).json({ error: e.message }); }
 });
 app.get("/api/order/hero/:id", async (req, res) => {
-  try { res.json({ data: await heroLegacy({ action: "getStatus", id: req.params.id }) }); }
+  try {
+    // Use the same V2 status response that the main script uses, so the
+    // relay returns the current Hero code after every fresh-SMS request.
+    const result = await heroLegacy({ action: "getStatusV2", id: req.params.id });
+    res.set({
+      "Cache-Control": "no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0",
+      Pragma: "no-cache",
+      Expires: "0",
+    });
+    res.json(heroVerificationResult(result));
+  }
   catch (e) { res.status(502).json({ error: e.message }); }
 });
 
