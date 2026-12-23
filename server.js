@@ -9,6 +9,7 @@ const PORT = Number(process.env.PORT || 3000);
 const SMSCODE_BASE = process.env.SMSCODE_BASE_URL || "https://api.smscode.gg/v1";
 const SMSCODE_V2_BASE = process.env.SMSCODE_V2_BASE_URL || SMSCODE_BASE.replace(/\/v1\/?$/, "/v2");
 const HERO_BASE = process.env.HEROSMS_BASE_URL || "https://hero-sms.com";
+const TIGER_BASE = process.env.TIGERSMS_BASE_URL || "https://api.tiger-sms.com";
 // OTPMailbox may poll a statusUrl for several minutes. When SMSCode receives
 // a resend, its otp_code and otp_received_at are replaced by the new values.
 const configuredCodeTtl = Number(process.env.SMSCODE_CODE_TTL_MS || 300_000);
@@ -31,7 +32,9 @@ const json = async (response) => {
 };
 
 function tokenFor(provider) {
-  return provider === "hero" ? process.env.HEROSMS_TOKEN : process.env.SMSCODE_TOKEN;
+  if (provider === "hero") return process.env.HEROSMS_TOKEN;
+  if (provider === "tiger") return process.env.TIGERSMS_TOKEN;
+  return process.env.SMSCODE_TOKEN;
 }
 
 function requireToken(provider) {
@@ -62,6 +65,21 @@ async function heroLegacy(params) {
   const response = await fetch(`${HERO_BASE}/stubs/handler_api.php?${query}`);
   const text = await response.text();
   if (!response.ok || text.startsWith("BAD_") || text.startsWith("NO_")) throw new Error(text || `Hero SMS HTTP ${response.status}`);
+  return text;
+}
+
+async function tigerLegacy(params) {
+  const token = requireToken("tiger");
+  const query = new URLSearchParams({ api_key: token, ...params });
+  const response = await fetch(`${TIGER_BASE}/stubs/handler_api.php?${query}`);
+  const text = await response.text();
+  if (!response.ok) throw new Error(text || `Tiger SMS HTTP ${response.status}`);
+  let payload = null;
+  try { payload = JSON.parse(text); } catch { payload = null; }
+  if (payload && typeof payload === "object") {
+    const providerError = payload.error || payload.message || (payload.status === "error" ? text : "");
+    if (providerError) throw new Error(typeof providerError === "string" ? providerError : JSON.stringify(providerError));
+  }
   return text;
 }
 
@@ -120,10 +138,35 @@ function heroVerificationResult(raw) {
   return { success: true, status: "waiting", message: "waiting for a fresh verification code", code: null };
 }
 
+function tigerVerificationResult(raw) {
+  // Mirror the script's Tiger parsing: getStatusV2 carries the current code
+  // under sms.code (or a plain code/smsCode field), and the legacy getStatus
+  // endpoint returns STATUS_OK:<code>:<text>. The statusUrl tries V2 first
+  // and falls back to the legacy endpoint when V2 has no code yet, exactly
+  // like the direct Tiger flow in the main script, so OTPMailbox always
+  // sees the newest code after a fresh-SMS request.
+  let payload = raw;
+  if (typeof payload === "string") {
+    try { payload = JSON.parse(payload); } catch { payload = { raw: payload }; }
+  }
+  const data = payload?.data && typeof payload.data === "object" ? payload.data : payload;
+  const sms = data?.sms && typeof data.sms === "object" ? data.sms : payload?.sms;
+  let code = String(sms?.code || sms?.smsCode || data?.code || data?.smsCode || payload?.code || payload?.smsCode || "")
+    .match(/\b\d{4,8}\b/)?.[0] || null;
+  if (!code && typeof payload?.raw === "string" && payload.raw.toUpperCase().startsWith("STATUS_OK:")) {
+    const candidate = payload.raw.split(":", 3)[1] || "";
+    if (/^\d{4,8}$/.test(candidate.trim())) code = candidate.trim();
+  }
+  if (code) {
+    return { success: true, status: "success", message: "verification code received", code };
+  }
+  return { success: true, status: "waiting", message: "waiting for a fresh verification code", code: null };
+}
+
 app.get("/api/health", (_req, res) => res.json({ ok: true, service: "apple-number-gui", version: "no-server-file-write-1" }));
 app.get("/api/config-status", (_req, res) => res.json({
   ok: true,
-  providers: { smscode: Boolean(process.env.SMSCODE_TOKEN), hero: Boolean(process.env.HEROSMS_TOKEN) }
+  providers: { smscode: Boolean(process.env.SMSCODE_TOKEN), hero: Boolean(process.env.HEROSMS_TOKEN), tiger: Boolean(process.env.TIGERSMS_TOKEN) }
 }));
 
 app.get("/api/smscode/countries", async (_req, res) => {
@@ -176,6 +219,18 @@ app.post("/api/order", async (req, res) => {
       if (status !== "ACCESS_NUMBER") throw new Error(text);
       result = { data: { id, phone_number: number, status: "ACTIVE" } };
       record = { provider, id, number, createdAt: new Date().toISOString() };
+    } else if (provider === "tiger") {
+      const tigerCountry = heroCountry;
+      const tigerService = heroService;
+      if (!tigerCountry || !tigerService) throw new Error("اختر الدولة ومنتج Apple أولًا");
+      const text = await tigerLegacy({ action: "getNumberV2", service: tigerService, country: tigerCountry, ...(maxPrice ? { maxPrice } : {}) });
+      let payload = null;
+      try { payload = JSON.parse(text); } catch { payload = null; }
+      const id = payload?.activationId;
+      const number = payload?.phoneNumber;
+      if (!id || !number) throw new Error(text);
+      result = { data: { id, phone_number: number, status: "ACTIVE" } };
+      record = { provider, id, number, createdAt: new Date().toISOString() };
     } else throw new Error("مزود غير صالح");
     const statusUrl = `/api/order/${provider}/${record.id}`;
     record.statusUrl = statusUrl;
@@ -212,6 +267,40 @@ app.get("/api/order/hero/:id", async (req, res) => {
       Expires: "0",
     });
     res.json(heroVerificationResult(result));
+  }
+  catch (e) { res.status(502).json({ error: e.message }); }
+});
+app.get("/api/order/tiger/:id", async (req, res) => {
+  try {
+    // Use the same Tiger status responses that the main script uses, so the
+    // relay returns the current Tiger code after every fresh-SMS request.
+    // V2 first; when it has no code yet (or returns NOT_FOUND), fall back to
+    // the legacy getStatus endpoint (STATUS_OK:<code>:...), mirroring the
+    // direct Tiger flow in the main script.
+    let result = null;
+    let lastError = null;
+    try {
+      result = await tigerLegacy({ action: "getStatusV2", id: req.params.id });
+    } catch (e) {
+      lastError = e;
+    }
+    let parsed = tigerVerificationResult(result);
+    if (!parsed.code) {
+      try {
+        const legacy = await tigerLegacy({ action: "getStatus", id: req.params.id, full_text: "false" });
+        const legacyParsed = tigerVerificationResult(legacy);
+        if (legacyParsed.code) parsed = legacyParsed;
+      } catch (e) {
+        lastError = lastError || e;
+      }
+    }
+    if (!parsed.code && lastError && !result) throw lastError;
+    res.set({
+      "Cache-Control": "no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0",
+      Pragma: "no-cache",
+      Expires: "0",
+    });
+    res.json(parsed);
   }
   catch (e) { res.status(502).json({ error: e.message }); }
 });
